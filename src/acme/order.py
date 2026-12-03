@@ -18,10 +18,10 @@ CHALLENGE_STATUSES = ("pending", "processing", "valid", "invalid")
 EVENTS = ("authorize", "finalize", "complete", "fail")
 
 TRANSITIONS = {
-    "pending": {"authorize": "ready", "finalize": "processing", "fail": "invalid"},
-    "ready": {"finalize": "processing", "fail": "invalid"},
+    "pending": {"authorize": "ready"},
+    "ready": {"finalize": "processing"},
     "processing": {"complete": "valid", "fail": "invalid"},
-    "valid": {"fail": "invalid"},
+    "valid": {},
     "invalid": {},
 }
 
@@ -38,7 +38,7 @@ def parse_identifier(text):
     if "*" in body:
         raise ValueError("a wildcard takes the leading label only")
     labels = body.split(".")
-    if len(labels) < 1:
+    if len(labels) < 2:
         raise ValueError("identifiers carry at least two labels")
     for label in labels:
         if not 1 <= len(label) <= 63:
@@ -60,6 +60,8 @@ def parse_order(doc):
     seen = []
     for entry in listed:
         name = parse_identifier(entry)
+        if name in seen:
+            raise ValueError("identifiers must be unique within an order")
         seen.append(name)
     profile = doc["profile"]
     if profile not in PROFILES:
@@ -99,18 +101,25 @@ def verify_eab(proof, keys, account_key, url):
         raise ValueError("the account key is a non empty string")
     if not isinstance(url, str) or not url:
         raise ValueError("the expected url is a non empty string")
+    if header["alg"] != "HS256":
+        raise ValueError("the binding algorithm is HS256 only")
+    if header["url"] != url:
+        raise ValueError("the binding url does not match this request")
     kid = header["kid"]
     if kid not in keys:
         raise ValueError("the binding names an unknown key id")
     secret = keys[kid]
     if not isinstance(secret, (bytes, bytearray)) or not secret:
         raise ValueError("binding keys are non empty bytes")
+    if proof["payload"] != account_key:
+        raise ValueError("the payload must equal the account key")
+    signature = proof["signature"]
+    if len(signature) != 64 or any(char not in _HEX for char in signature):
+        raise ValueError("the binding signature is a lowercase hex digest")
     expected = hmac.new(
         bytes(secret), (proof["protected"] + "." + proof["payload"]).encode("utf-8"), hashlib.sha256
     ).hexdigest()
-    if len(proof["signature"]) != 64:
-        raise ValueError("the binding signature is a lowercase hex digest")
-    if expected.upper() != proof["signature"].upper():
+    if not hmac.compare_digest(expected, signature):
         raise ValueError("the binding signature does not verify")
     return kid
 
@@ -123,6 +132,8 @@ def check_challenge(identifier, challenge):
     ctype = challenge["type"]
     if ctype not in CHALLENGE_TYPES:
         raise ValueError("unknown challenge type")
+    if name.startswith("*.") and ctype != "dns-01":
+        raise ValueError("a wildcard identifier accepts dns-01 only")
     token = challenge["token"]
     if not isinstance(token, str) or not 1 <= len(token) <= 64:
         raise ValueError("challenge tokens hold one to sixty four characters")
@@ -185,7 +196,7 @@ def advance_order(session, stage):
         raise ValueError("unknown stage")
     current = STAGES.index(session["stage"])
     target = STAGES.index(stage)
-    if target < current:
+    if target != current + 1:
         raise ValueError("finalize stages advance one step at a time")
     state = copy.deepcopy(session)
     if stage == "parsed":
